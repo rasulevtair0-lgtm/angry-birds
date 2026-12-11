@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>igra</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: linear-gradient(#87ceeb 0%, #b0e0e6 60%, #f4e4bc 100%);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: #fff;
+  }
+  #game {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    background: linear-gradient(#87ceeb 0%, #b0e0e6 70%, #f4e4bc 100%);
+    box-shadow: 0 0 30px rgba(0,0,0,.25);
+    border-radius: 6px;
+    max-width: 100%; max-height: 100%;
+  }
+  #ui {
+    position: fixed; top: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: center;
+    pointer-events: none; z-index: 10;
+    font-weight: 700; text-shadow: 1px 1px 2px rgba(0,0,0,.5);
+    font-size: clamp(14px, 2.4vw, 20px);
+  }
+  #ui .pill {
+    background: rgba(0,0,0,.35);
+    padding: 6px 12px; border-radius: 20px;
+    pointer-events: auto;
+  }
+  button {
+    background: #e74c3c; color: #fff; border: none;
+    padding: 8px 14px; border-radius: 20px;
+    font-weight: 700; cursor: pointer;
+    font-size: clamp(12px, 2vw, 16px);
+    box-shadow: 0 3px 0 #a83226;
+  }
+  button:active { transform: translateY(2px); box-shadow: 0 1px 0 #a83226; }
+  #overlay {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,.6);
+    display: none; align-items: center; justify-content: center;
+    z-index: 20; flex-direction: column; gap: 16px;
+    text-align: center; padding: 20px;
+  }
+  #overlay.show { display: flex; }
+  #overlay h1 { font-size: clamp(24px, 6vw, 48px); }
+  #overlay p { font-size: clamp(14px, 3vw, 20px); }
+  #hint {
+    position: fixed; bottom: 10px; left: 0; right: 0;
+    text-align: center; font-size: clamp(11px, 2vw, 14px);
+    color: #fff; text-shadow: 1px 1px 2px rgba(0,0,0,.5);
+    pointer-events: none; opacity: .85;
+  }
+</style>
+</head>
+<body>
+<div id="game">
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="ui">
+  <div class="pill">Уровень: <span id="level">1</span></div>
+  <div class="pill">Очки: <span id="score">0</span></div>
+  <button id="restart">↻ Рестарт</button>
+</div>
+
+<div id="hint">Тяни птицу назад и отпускай 🎯</div>
+
+<div id="overlay">
+  <h1 id="ovTitle">Уровень пройден!</h1>
+  <p id="ovText">Отличная работа</p>
+  <button id="ovBtn">Дальше</button>
+</div>
+
+<script>
+(() => {
+  // ============ НАСТРОЙКИ ============
+  const WORLD_W = 1200;          // логическая ширина мира
+  const WORLD_H = 600;           // логическая высота мира
+  const GROUND_Y = WORLD_H - 60; // y земли
+  const GRAVITY = 0.45;
+  const FRICTION = 0.985;
+  const BOUNCE = 0.35;
+  const SLING = { x: 180, y: GROUND_Y - 90 };
+  const MAX_PULL = 120;
+
+  // ============ CANVAS + АДАПТАЦИЯ ============
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  let scale = 1, offsetX = 0, offsetY = 0;
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const availW = window.innerWidth;
+    const availH = window.innerHeight;
+    const ratio = WORLD_W / WORLD_H;
+    let w = availW, h = availW / ratio;
+    if (h > availH) { h = availH; w = availH * ratio; }
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    scale = (w * dpr) / WORLD_W;
+  }
+  window.addEventListener('resize', resize);
+
+  // Преобразование экранных координат -> мировых
+  function toWorld(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) / rect.width * WORLD_W;
+    const y = (clientY - rect.top) / rect.height * WORLD_H;
+    return { x, y };
+  }
+
+  // ============ УТИЛИТЫ ============
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const dist2 = (a, b) => { const dx = a.x-b.x, dy = a.y-b.y; return dx*dx+dy*dy; };
+  function aabbOverlap(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // ============ КЛАССЫ ============
+  class Bird {
+    constructor(x, y) {
+      this.x = x; this.y = y;
+      this.vx = 0; this.vy = 0;
+      this.r = 18;
+      this.launched = false;
+      this.resting = 0;
+      this.alive = true;
+    }
+    update() {
+      if (!this.launched) return;
+      this.vy += GRAVITY;
+      this.x += this.vx;
+      this.y += this.vy;
+      // Земля
+      if (this.y + this.r > GROUND_Y) {
+        this.y = GROUND_Y - this.r;
+        this.vy *= -BOUNCE;
+        this.vx *= 0.8;
+        if (Math.abs(this.vy) < 1.5) this.vy = 0;
+      }
+      // Стены
+      if (this.x - this.r < 0) { this.x = this.r; this.vx *= -BOUNCE; }
+      if (this.x + this.r > WORLD_W) { this.x = WORLD_W - this.r; this.vx *= -BOUNCE; }
+      // Отдых
+      if (Math.abs(this.vx) < 0.2 && Math.abs(this.vy) < 0.2 && this.y + this.r >= GROUND_Y - 1) {
+        this.resting++;
+      } else this.resting = 0;
+      if (this.resting > 60) this.alive = false;
+    }
+    draw() {
+      ctx.save();
+      // Тело
+      ctx.fillStyle = '#e74c3c';
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.r, 0, Math.PI * 2);
+      ctx.fill();
+      // Брюшко
+      ctx.fillStyle = '#f5b7a8';
+      ctx.beginPath();
+      ctx.arc(this.x + 2, this.y + 5, this.r * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+      // Глаза
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(this.x - 5, this.y - 4, 5, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(this.x + 5, this.y - 4, 5, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#000';
+      ctx.beginPath(); ctx.arc(this.x - 4, this.y - 4, 2, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(this.x + 6, this.y - 4, 2, 0, Math.PI*2); ctx.fill();
+      // Клюв
+      ctx.fillStyle = '#f39c12';
+      ctx.beginPath();
+      ctx.moveTo(this.x + 10, this.y);
+      ctx.lineTo(this.x + 22, this.y + 2);
+      ctx.lineTo(this.x + 10, this.y + 6);
+      ctx.closePath(); ctx.fill();
+      // Брови
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(this.x - 9, this.y - 10); ctx.lineTo(this.x - 2, this.y - 7);
+      ctx.moveTo(this.x + 9, this.y - 10); ctx.lineTo(this.x + 2, this.y - 7);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  class Block {
+    constructor(x, y, w, h, type = 'wood') {
+      this.x = x; this.y = y; this.w = w; this.h = h;
+      this.vx = 0; this.vy = 0;
+      this.type = type;
+      this.hp = type === 'wood' ? 40 : 80;
+      this.maxHp = this.hp;
+      this.onGround = false;
+    }
+    update() {
+      this.vy += GRAVITY;
+      this.x += this.vx;
+      this.y += this.vy;
+      this.vx *= FRICTION;
+      if (this.y + this.h > GROUND_Y) {
+        this.y = GROUND_Y - this.h;
+        if (Math.abs(this.vy) > 4) this.hp -= Math.abs(this.vy) * 2;
+        this.vy *= -BOUNCE * 0.5;
+        this.vx *= 0.7;
+        if (Math.abs(this.vy) < 1) this.vy = 0;
+        this.onGround = true;
+      } else this.onGround = false;
+      if (this.x < 0) { this.x = 0; this.vx *= -0.3; }
+      if (this.x + this.w > WORLD_W) { this.x = WORLD_W - this.w; this.vx *= -0.3; }
+    }
+    draw() {
+      const dmg = 1 - this.hp / this.maxHp;
+      let color = '#c28b4a';
+      if (this.type === 'stone') color = '#8a8a8a';
+      ctx.fillStyle = color;
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+      ctx.strokeStyle = 'rgba(0,0,0,.4)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(this.x, this.y, this.w, this.h);
+      // Трещины при повреждении
+      if (dmg > 0.3) {
+        ctx.strokeStyle = 'rgba(0,0,0,.5)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(this.x + this.w*0.2, this.y);
+        ctx.lineTo(this.x + this.w*0.5, this.y + this.h*0.6);
+        ctx.lineTo(this.x + this.w*0.8, this.y + this.h);
+        ctx.stroke();
+      }
+    }
+  }
+
+  class Pig {
+    constructor(x, y, r = 22) {
+      this.x = x; this.y = y; this.r = r;
+      this.vx = 0; this.vy = 0;
+      this.hp = 30;
+      this.alive = true;
+    }
+    update() {
+      this.vy += GRAVITY;
+      this.x += this.vx;
+      this.y += this.vy;
+      this.vx *= FRICTION;
+      if (this.y + this.r > GROUND_Y) {
+        this.y = GROUND_Y - this.r;
+        if (Math.abs(this.vy) > 6) this.hp -= Math.abs(this.vy) * 2;
+        this.vy *= -BOUNCE * 0.4;
+        this.vx *= 0.7;
+        if (Math.abs(this.vy) < 1) this.vy = 0;
+      }
+      if (this.x - this.r < 0) { this.x = this.r; this.vx *= -0.3; }
+      if (this.x + this.r > WORLD_W) { this.x = WORLD_W - this.r; this.vx *= -0.3; }
+      if (this.hp <= 0) this.alive = false;
+    }
+    draw() {
+      ctx.save();
+      ctx.fillStyle = '#7ec850';
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.r, 0, Math.PI*2);
+      ctx.fill();
+      // Пятачок
+      ctx.fillStyle = '#5fa83a';
+      ctx.beginPath();
+      ctx.ellipse(this.x, this.y + 4, this.r*0.4, this.r*0.3, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle = '#2d5016';
+      ctx.beginPath(); ctx.arc(this.x - 4, this.y + 4, 2, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(this.x + 4, this.y + 4, 2, 0, Math.PI*2); ctx.fill();
+      // Глаза
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(this.x - 7, this.y - 6, 5, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(this.x + 7, this.y - 6, 5, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#000';
+      ctx.beginPath(); ctx.arc(this.x - 6, this.y - 6, 2, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(this.x + 8, this.y - 6, 2, 0, Math.PI*2); ctx.fill();
+      // Уши
+      ctx.fillStyle = '#7ec850';
+      ctx.beginPath();
+      ctx.moveTo(this.x - this.r*0.7, this.y - this.r*0.7);
+      ctx.lineTo(this.x - this.r*0.3, this.y - this.r*0.9);
+      ctx.lineTo(this.x - this.r*0.2, this.y - this.r*0.5);
+      ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(this.x + this.r*0.7, this.y - this.r*0.7);
+      ctx.lineTo(this.x + this.r*0.3, this.y - this.r*0.9);
+      ctx.lineTo(this.x + this.r*0.2, this.y - this.r*0.5);
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // ============ УРОВНИ ============
+  const levels = [
+    // Уровень 1 — простой
+    () => ({
+      birds: 3,
+      blocks: [
+        new Block(850, GROUND_Y - 40, 30, 40),
+        new Block(950, GROUND_Y - 40, 30, 40),
+        new Block(840, GROUND_Y - 55, 150, 15),
+        new Block(870, GROUND_Y - 95, 30, 40),
+        new Block(930, GROUND_Y - 95, 30, 40),
+        new Block(860, GROUND_Y - 110, 110, 15),
+      ],
+      pigs: [
+        new Pig(915, GROUND_Y - 75),
+        new Pig(915, GROUND_Y - 130),
+      ]
+    }),
+    // Уровень 2 — башня
+    () => ({
+      birds: 4,
+      blocks: [
+        new Block(800, GROUND_Y - 30, 30, 30, 'stone'),
+        new Block(900, GROUND_Y - 30, 30, 30, 'stone'),
+        new Block(790, GROUND_Y - 45, 150, 15),
+        new Block(830, GROUND_Y - 85, 30, 40),
+        new Block(890, GROUND_Y - 85, 30, 40),
+        new Block(820, GROUND_Y - 100, 110, 15),
+        new Block(860, GROUND_Y - 140, 30, 40),
+        new Block(1000, GROUND_Y - 40, 30, 40),
+        new Block(1060, GROUND_Y - 40, 30, 40),
+        new Block(990, GROUND_Y - 55, 110, 15),
+      ],
+      pigs: [
+        new Pig(875, GROUND_Y - 65),
+        new Pig(875, GROUND_Y - 120),
+        new Pig(1045, GROUND_Y - 75),
+      ]
+    }),
+    // Уровень 3 — крепость
+    () => ({
+      birds: 5,
+      blocks: [
+        new Block(750, GROUND_Y - 50, 30, 50, 'stone'),
+        new Block(900, GROUND_Y - 50, 30, 50, 'stone'),
+        new Block(1050, GROUND_Y - 50, 30, 50, 'stone'),
+        new Block(740, GROUND_Y - 65, 200, 15),
+        new Block(1040, GROUND_Y - 65, 50, 15),
+        new Block(780, GROUND_Y - 105, 30, 40),
+        new Block(870, GROUND_Y - 105, 30, 40),
+        new Block(770, GROUND_Y - 120, 140, 15),
+        new Block(820, GROUND_Y - 160, 30, 40),
+        new Block(820, GROUND_Y - 175, 40, 15),
+      ],
+      pigs: [
+        new Pig(825, GROUND_Y - 85),
+        new Pig(840, GROUND_Y - 140),
+        new Pig(1065, GROUND_Y - 85),
+        new Pig(950, GROUND_Y - 20),
+      ]
+    }),
+  ];
+
+  // ============ СОСТОЯНИЕ ИГРЫ ============
+  const game = {
+    levelIdx: 0,
+    score: 0,
+    birdsLeft: 0,
+    birds: [],
+    blocks: [],
+    pigs: [],
+    activeBird: null,
+    aiming: false,
+    aimX: 0, aimY: 0,
+    waitNext: 0,
+    state: 'playing', // playing | win | lose
+  };
+
+  function loadLevel(idx) {
+    const lvl = levels[idx]();
+    game.levelIdx = idx;
+    game.birdsLeft = lvl.birds;
+    game.blocks = lvl.blocks;
+    game.pigs = lvl.pigs;
+    game.birds = [];
+    game.activeBird = spawnBird();
+    game.state = 'playing';
+    game.waitNext = 0;
+    updateUI();
+  }
+
+  function spawnBird() {
+    game.birdsLeft--;
+    const b = new Bird(SLING.x, SLING.y);
+    game.activeBird = b;
+    return b;
+  }
+
+  function updateUI() {
+    document.getElementById('level').textContent = game.levelIdx + 1;
+    document.getElementById('score').textContent = game.score;
+  }
+
+  // ============ ФИЗИКА СТОЛКНОВЕНИЙ ============
+  function collideBirdWithBlocks() {
+    const b = game.activeBird;
+    if (!b || !b.launched) return;
+    for (const bl of game.blocks) {
+      // ближайшая точка прямоугольника к центру птицы
+      const cx = clamp(b.x, bl.x, bl.x + bl.w);
+      const cy = clamp(b.y, bl.y, bl.y + bl.h);
+      const dx = b.x - cx, dy = b.y - cy;
+      const d2 = dx*dx + dy*dy;
+      if (d2 < b.r * b.r) {
+        const d = Math.sqrt(d2) || 0.01;
+        const nx = dx / d, ny = dy / d;
+        const overlap = b.r - d;
+        b.x += nx * overlap;
+        b.y += ny * overlap;
+        // Скорость удара
+        const impact = Math.hypot(b.vx, b.vy);
+        bl.hp -= impact * 3;
+        // Передать импульс блоку
+        bl.vx += b.vx * 0.4;
+        bl.vy += b.vy * 0.4;
+        // Отскок птицы
+        const dot = b.vx * nx + b.vy * ny;
+        b.vx = (b.vx - 2 * dot * nx) * 0.5;
+        b.vy = (b.vy - 2 * dot * ny) * 0.5;
+        if (impact > 6) game.score += 20;
+      }
+    }
+  }
+
+  function collideBirdWithPigs() {
+    const b = game.activeBird;
+    if (!b || !b.launched) return;
+    for (const p of game.pigs) {
+      if (!p.alive) continue;
+      const dx = b.x - p.x, dy = b.y - p.y;
+      const rr = b.r + p.r;
+      if (dx*dx + dy*dy < rr*rr) {
+        const impact = Math.hypot(b.vx, b.vy);
+        p.hp -= impact * 5 + 10;
+        p.vx += b.vx * 0.5;
+        p.vy += b.vy * 0.5;
+        b.vx *= 0.6; b.vy *= 0.6;
+        if (!p.alive) game.score += 100;
+      }
+    }
+  }
+
+  function collideBlocks() {
+    for (let i = 0; i < game.blocks.length; i++) {
+      const a = game.blocks[i];
+      for (let j = i + 1; j < game.blocks.length; j++) {
+        const b = game.blocks[j];
+        if (!aabbOverlap(a, b)) continue;
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox < oy) {
+          // разделение по X
+          if (a.x < b.x) { a.x -= ox/2; b.x += ox/2; }
+          else { a.x += ox/2; b.x -= ox/2; }
+          const rv = a.vx - b.vx;
+          a.vx -= rv * 0.5;
+          b.vx += rv * 0.5;
+          const impact = Math.abs(rv);
+          if (impact > 3) { a.hp -= impact; b.hp -= impact; }
+        } else {
+          if (a.y < b.y) { a.y -= oy/2; b.y += oy/2; }
+          else { a.y += oy/2; b.y -= oy/2; }
+          const rv = a.vy - b.vy;
+          a.vy -= rv * 0.5;
+          b.vy += rv * 0.5;
+          const impact = Math.abs(rv);
+          if (impact > 3) { a.hp -= impact; b.hp -= impact; }
+        }
+      }
+    }
+  }
+
+  function collideBlocksWithPigs() {
+    for (const bl of game.blocks) {
+      for (const p of game.pigs) {
+        if (!p.alive) continue;
+        const cx = clamp(p.x, bl.x, bl.x + bl.w);
+        const cy = clamp(p.y, bl.y, bl.y + bl.h);
+        const dx = p.x - cx, dy = p.y - cy;
+        const rr = p.r;
+        if (dx*dx + dy*dy < rr*rr) {
+          const d = Math.sqrt(dx*dx + dy*dy) || 0.01;
+          const nx = dx/d, ny = dy/d;
+          const overlap = rr - d;
+          p.x += nx * overlap;
+          p.y += ny * overlap;
+          const impact = Math.hypot(bl.vx, bl.vy);
+          if (impact > 2) p.hp -= impact * 3;
+          p.vx += bl.vx * 0.3;
+          p.vy += bl.vy * 0.3;
+          bl.vx *= 0.7; bl.vy *= 0.7;
+          if (!p.alive) game.score += 100;
+        }
+      }
+    }
+  }
+
+  // ============ ВВОД ============
+  function onPointerDown(e) {
+    if (game.state !== 'playing') return;
+    const b = game.activeBird;
+    if (!b || b.launched) return;
+    const p = toWorld(e.clientX, e.clientY);
+    const d2 = (p.x - b.x)**2 + (p.y - b.y)**2;
+    if (d2 < (b.r + 25)**2) {
+      game.aiming = true;
+    }
+  }
+  function onPointerMove(e) {
+    if (!game.aiming) return;
+    const p = toWorld(e.clientX, e.clientY);
+    let dx = p.x - SLING.x;
+    let dy = p.y - SLING.y;
+    const d = Math.hypot(dx, dy);
+    if (d > MAX_PULL) { dx = dx/d*MAX_PULL; dy = dy/d*MAX_PULL; }
+    game.aimX = SLING.x + dx;
+    game.aimY = SLING.y + dy;
+    game.activeBird.x = game.aimX;
+    game.activeBird.y = game.aimY;
+  }
+  function onPointerUp() {
+    if (!game.aiming) return;
+    game.aiming = false;
+    const b = game.activeBird;
+    if (!b) return;
+    const dx = SLING.x - b.x;
+    const dy = SLING.y - b.y;
+    if (Math.hypot(dx, dy) < 15) {
+      // слишком слабо — вернуть на место
+      b.x = SLING.x; b.y = SLING.y;
+      return;
+    }
+    b.vx = dx * 0.22;
+    b.vy = dy * 0.22;
+    b.launched = true;
+  }
+
+  canvas.addEventListener('mousedown', onPointerDown);
+  window.addEventListener('mousemove', onPointerMove);
+  window.addEventListener('mouseup', onPointerUp);
+  canvas.addEventListener('touchstart', (e) => { e.preventDefault(); onPointerDown(e.touches[0]); }, { passive: false });
+  window.addEventListener('touchmove', (e) => { if (game.aiming) e.preventDefault(); onPointerMove(e.touches[0]); }, { passive: false });
+  window.addEventListener('touchend', (e) => { onPointerUp(); }, { passive: false });
+
+  // ============ ОТРИСОВКА ============
+  function drawBackground() {
+    // Облака
+    ctx.fillStyle = 'rgba(255,255,255,.8)';
+    const t = performance.now() * 0.00005;
+    for (let i = 0; i < 4; i++) {
+      const cx = ((i * 300 + t * WORLD_W * 3) % (WORLD_W + 200)) - 100;
+      const cy = 80 + i * 40;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 25, 0, Math.PI*2);
+      ctx.arc(cx + 25, cy - 5, 30, 0, Math.PI*2);
+      ctx.arc(cx + 55, cy, 22, 0, Math.PI*2);
+      ctx.fill();
+    }
+    // Холмы
+    ctx.fillStyle = '#6ab04c';
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y);
+    for (let x = 0; x <= WORLD_W; x += 40) {
+      ctx.lineTo(x, GROUND_Y - 20 - Math.sin(x * 0.01) * 15);
+    }
+    ctx.lineTo(WORLD_W, GROUND_Y);
+    ctx.closePath();
+    ctx.fill();
+    // Земля
+    ctx.fillStyle = '#8b5a2b';
+    ctx.fillRect(0, GROUND_Y, WORLD_W, WORLD_H - GROUND_Y);
+    ctx.fillStyle = '#6b8e23';
+    ctx.fillRect(0, GROUND_Y, WORLD_W, 6);
+  }
+
+  function drawSlingshot() {
+    // Задняя резинка
+    if (game.aiming && game.activeBird) {
+      ctx.strokeStyle = '#3a2414';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(SLING.x - 10, SLING.y - 5);
+      ctx.lineTo(game.activeBird.x, game.activeBird.y);
+      ctx.stroke();
+    }
+    // Стойка
+    ctx.fillStyle = '#5a3a1a';
+    ctx.fillRect(SLING.x - 6, SLING.y, 12, GROUND_Y - SLING.y);
+    // Рогатина
+    ctx.fillRect(SLING.x - 18, SLING.y - 10, 10, 15);
+    ctx.fillRect(SLING.x + 8, SLING.y - 10, 10, 15);
+    // Передняя резинка
+    if (game.aiming && game.activeBird) {
+      ctx.strokeStyle = '#3a2414';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(SLING.x + 13, SLING.y - 5);
+      ctx.lineTo(game.activeBird.x, game.activeBird.y);
+      ctx.stroke();
+    }
+  }
+
+  function drawTrajectoryPreview() {
+    if (!game.aiming || !game.activeBird) return;
+    const b = game.activeBird;
+    const dx = SLING.x - b.x;
+    const dy = SLING.y - b.y;
+    let vx = dx * 0.22, vy = dy * 0.22;
+    let x = b.x, y = b.y;
+    ctx.fillStyle = 'rgba(255,255,255,.7)';
+    for (let i = 0; i < 30; i++) {
+      vy += GRAVITY;
+      x += vx; y += vy;
+      if (y > GROUND_Y) break;
+      if (i % 2 === 0) {
+        ctx.beginPath();
+        ctx.arc(x, y, 3, 0, Math.PI*2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function render() {
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, WORLD_W, WORLD_H);
+    drawBackground();
+    drawSlingshot();
+    drawTrajectoryPreview();
+    for (const bl of game.blocks) bl.draw();
+    for (const p of game.pigs) if (p.alive) p.draw();
+    if (game.activeBird) game.activeBird.draw();
+
+    // Индикатор оставшихся птиц
+    ctx.fillStyle = '#e74c3c';
+    for (let i = 0; i < game.birdsLeft; i++) {
+      ctx.beginPath();
+      ctx.arc(40 + i * 30, WORLD_H - 30, 10, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  // ============ ГЛАВНЫЙ ЦИКЛ ============
+  function update() {
+    if (game.state !== 'playing') return;
+
+    if (game.activeBird) game.activeBird.update();
+    for (const bl of game.blocks) bl.update();
+    for (const p of game.pigs) if (p.alive) p.update();
+
+    collideBirdWithBlocks();
+    collideBirdWithPigs();
+    collideBlocks();
+    collideBlocksWithPigs();
+
+    // Удаление мёртвых
+    game.blocks = game.blocks.filter(b => b.hp > 0);
+    game.pigs = game.pigs.filter(p => p.alive);
+
+    // Проверка: птица остановилась или улетела за экран
+    if (game.activeBird && game.activeBird.launched) {
+      const b = game.activeBird;
+      if (!b.alive || b.x > WORLD_W + 50 || b.y > WORLD_H + 50) {
+        game.waitNext++;
+        if (game.waitNext > 40) {
+          game.activeBird = null;
+          game.waitNext = 0;
+          // Проверка победы
+          if (game.pigs.length === 0) {
+            game.state = 'win';
+            game.score += game.birdsLeft * 200;
+            showOverlay(
+              game.levelIdx === levels.length - 1 ? '🏆 Победа!' : '✨ Уровень пройден!',
+              `Очки: ${game.score}`,
+              game.levelIdx === levels.length - 1 ? 'Заново' : 'Дальше',
+              () => {
+                if (game.levelIdx === levels.length - 1) {
+                  game.score = 0;
+                  loadLevel(0);
+                } else {
+                  loadLevel(game.levelIdx + 1);
+                }
+                hideOverlay();
+              }
+            );
+            return;
+          }
+          // Следующая птица или поражение
+          if (game.birdsLeft > 0) {
+            spawnBird();
+          } else {
+            game.state = 'lose';
+            showOverlay('💥 Поражение', 'Свиньи выжили. Попробуй ещё!', 'Повторить', () => {
+              loadLevel(game.levelIdx);
+              hideOverlay();
+            });
+          }
+        }
+      }
+    }
+
+    updateUI();
+  }
+
+  function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // ============ OVERLAY ============
+  const overlay = document.getElementById('overlay');
+  const ovTitle = document.getElementById('ovTitle');
+  const ovText = document.getElementById('ovText');
+  const ovBtn = document.getElementById('ovBtn');
+  function showOverlay(title, text, btn, cb) {
+    ovTitle.textContent = title;
+    ovText.textContent = text;
+    ovBtn.textContent = btn;
+    ovBtn.onclick = cb;
+    overlay.classList.add('show');
+  }
+  function hideOverlay() { overlay.classList.remove('show'); }
+
+  // ============ СТАРТ ============
+  document.getElementById('restart').onclick = () => {
+    game.score = 0;
+    loadLevel(0);
+    hideOverlay();
+  };
+
+  resize();
+  loadLevel(0);
+  loop();
+})();
+</script>
+</body>
+</html>
